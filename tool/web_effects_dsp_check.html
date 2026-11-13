@@ -35,7 +35,7 @@ function runDspAssertions () {
   check('注册名常量', G.PROCESSOR_NAME === 'guitarbook-effects', G.PROCESSOR_NAME);
 
   const kinds = G.BUILTIN_KINDS;
-  check('12 种内置效果器', kinds.length === 12, kinds.join(','));
+  check('11 种内置效果器', kinds.length === 11, kinds.join(','));
 
   // 静音输入 → 静音输出
   {
@@ -47,7 +47,7 @@ function runDspAssertions () {
     check('静音输入 → 静音输出', peak === 0, 'peak=' + peak);
   }
 
-  // 三种采样率 × 12 kind，参数取 0/1，输出必须有限
+  // 三种采样率 × 11 kind，参数取 0/1，输出必须有限
   {
     let bad = '';
     let count = 0;
@@ -68,7 +68,7 @@ function runDspAssertions () {
         }
       }
     }
-    check('3 采样率 × 12 kind 输出有限 (' + count + ' 组)', bad === '', bad);
+    check('3 采样率 × 11 kind 输出有限 (' + count + ' 组)', bad === '', bad);
   }
 
   // amp 参考渲染（对齐原生 renderAmp：输入 0.12*(sin110+sin997+sin6000)）
@@ -229,263 +229,6 @@ function runDspAssertions () {
     let tail = 0;
     for (let i = 1000; i < 4096; i++) tail = Math.max(tail, Math.abs(wet[i]));
     check('reverb mix=1 → [1000,4096) 有尾巴 > 0.0001', tail > 0.0001, 'tail=' + tail.toExponential(3));
-  }
-
-  // 箱琴 Marimba（权威规格 docs/marimba_effect_spec.md §8）
-  {
-    const MARIMBA_RATE = 48000;
-    const renderMarimba = (params, samples) => {
-      const fx = new G.BuiltinEffect('marimba', MARIMBA_RATE);
-      for (let i = 0; i < params.length; i++) fx.setParameterValue(i, params[i]);
-      fx.prepareToPlay(MARIMBA_RATE, 512);
-      const l = new Float64Array(samples), r = new Float64Array(samples);
-      for (let i = 0; i < samples; i++) {
-        const t = i / MARIMBA_RATE;
-        const ramp = t < 0.02 ? t / 0.02 : 1;
-        const s = 0.3 * ramp * Math.sin(t * 2 * Math.PI * 220);
-        l[i] = s; r[i] = s;
-      }
-      fx.processBlock(l, r, samples);
-      return l;
-    };
-    // 拨弦渲染：5 ms 起音斜坡 + 持续正弦，按 512 采样分块推进
-    //（与 tool/effects_worklet_test.js 的 pluckInput / renderMarimba 同形，数值可直接对照）
-    const renderMarimbaPluck = (params, samples, amplitude, frequency) => {
-      const fx = new G.BuiltinEffect('marimba', MARIMBA_RATE);
-      for (let i = 0; i < params.length; i++) fx.setParameterValue(i, params[i]);
-      fx.prepareToPlay(MARIMBA_RATE, 512);
-      const l = new Float64Array(samples), r = new Float64Array(samples);
-      for (let i = 0; i < samples; i++) {
-        const t = i / MARIMBA_RATE;
-        const attack = t < 0.005 ? t / 0.005 : 1;
-        const s = amplitude * attack * Math.sin(t * 2 * Math.PI * frequency);
-        l[i] = s; r[i] = s;
-      }
-      for (let start = 0; start < samples; start += 512) {
-        const count = Math.min(512, samples - start);
-        fx.processBlock(l.subarray(start, start + count), r.subarray(start, start + count), count);
-      }
-      return l;
-    };
-
-    // 首个非零采样下标（找不到返回 -1）
-    const firstNonZero = (buffer) => {
-      for (let i = 0; i < buffer.length; i++) if (Math.abs(buffer[i]) > 1e-6) return i;
-      return -1;
-    };
-
-    // 区间峰值幅度
-    const peakAmplitude = (buffer) => {
-      let peak = 0;
-      for (let i = 0; i < buffer.length; i++) peak = Math.max(peak, Math.abs(buffer[i]));
-      return peak;
-    };
-
-    // 末个非零采样下标（找不到返回 -1）：用来量余音长度
-    const lastNonZero = (buffer) => {
-      for (let i = buffer.length - 1; i >= 0; i--) if (Math.abs(buffer[i]) > 1e-9) return i;
-      return -1;
-    };
-
-    // Goertzel 幅度：频率 frequency 在 [start, start+count) 上的幅度估计
-    //（与 tool/effects_worklet_test.js 同算法，用于测量木琴湿声的模态结构）
-    const goertzelAmplitude = (buffer, start, count, frequency, rate) => {
-      const coeff = 2 * Math.cos(2 * Math.PI * frequency / rate);
-      let s1 = 0, s2 = 0;
-      for (let i = 0; i < count; i++) {
-        const s0 = buffer[start + i] + coeff * s1 - s2;
-        s2 = s1;
-        s1 = s0;
-      }
-      const power = s1 * s1 + s2 * s2 - coeff * s1 * s2;
-      return Math.sqrt(Math.max(0, power)) / count;
-    };
-
-    // 基频估计：在期望频率附近做频域峰值搜索（用上面的 Goertzel）。
-    // 不用「上升过零间隔中位数」——新模态模型五次泛音很强，起音段会多出过零点，
-    // 把 220 Hz 误判成 ~436 Hz；频域峰值对强高次模态稳健（实测偏差约 1.5 音分）。
-    const estimatePitch = (buffer, start, count, centerHz, spanHz, rate) => {
-      let bestHz = centerHz, bestAmp = -1;
-      for (let f = centerHz - spanHz; f <= centerHz + spanHz + 1e-9; f += 0.05) {
-        const amp = goertzelAmplitude(buffer, start, count, f, rate);
-        if (amp > bestAmp) { bestAmp = amp; bestHz = f; }
-      }
-      return bestHz;
-    };
-
-    // 幅度包络：每隔 hopMs 毫秒取一次 Goertzel 幅度（起点 start、窗长 win 采样）
-    const amplitudeEnvelope = (buffer, start, frequency, rate, hopMs, win) => {
-      const hop = Math.round(rate * hopMs / 1000);
-      const out = [];
-      for (let s = start; s + win <= buffer.length; s += hop) {
-        out.push([s / rate, goertzelAmplitude(buffer, s, win, frequency, rate)]);
-      }
-      return out;
-    };
-
-    // T60：包络下降到起音幅度 1/1000（−60 dB）所需的时间；找不到返回 NaN
-    const estimateT60 = (envelope, onsetAmplitude) => {
-      if (!(onsetAmplitude > 0)) return NaN;
-      const target = onsetAmplitude / 1000;
-      for (const [time, amplitude] of envelope) {
-        if (amplitude <= target || amplitude < 1e-9) return time;
-      }
-      return NaN;
-    };
-
-    // 延音修复后，衰减参数默认值由 1.2 s 调整为 1.8 s（规格 §参数表），断言统一用新默认值
-    const MARIMBA_DECAY = 1.8;
-
-    const wet = renderMarimba([0, MARIMBA_DECAY, 0.6, 0.5, 1, 1], 12000);
-    let first = -1;
-    for (let i = 0; i < wet.length; i++) { if (wet[i] !== 0) { first = i; break; } }
-    check('箱琴：拨弦后约 53 ms 出现音符', first > 2400 && first < 3600, 'first=' + first);
-    // 音高：规格 §8.3 要求误差 < 5 音分（频域峰值搜索，对强五次泛音稳健）
-    // 实测（新模型，decay 1.8 s）：hz=220.20 → 1.57 音分
-    const hz = first >= 0 ? estimatePitch(wet, first, 8192, 220, 10, MARIMBA_RATE) : 0;
-    const cents = hz > 0 ? Math.abs(1200 * Math.log2(hz / 220)) : Infinity;
-    check('箱琴：音符音高 ≈ 220 Hz（误差 < 5 音分）', cents < 5, 'hz=' + hz.toFixed(3) + ' cents=' + cents.toFixed(2));
-
-    const dry = renderMarimba([0, MARIMBA_DECAY, 0.6, 0.5, 0, 1], 4096);
-    let maxDiff = 0;
-    for (let i = 0; i < 4096; i++) {
-      const t = i / MARIMBA_RATE;
-      const ramp = t < 0.02 ? t / 0.02 : 1;
-      const s = 0.3 * ramp * Math.sin(t * 2 * Math.PI * 220);
-      maxDiff = Math.max(maxDiff, Math.abs(dry[i] - s));
-    }
-    check('箱琴：干湿比 = 0 时干声直通', maxDiff < 1e-9, 'maxDiff=' + maxDiff);
-
-    // 规格 §8.10 模态结构：基频 + 五次泛音（4×f0）为主，二/三次泛音被抑制，十分音很弱
-    //（干湿比 = 1、输出 = 1，测到的就是纯湿声）
-    // 实测（新模型，decay 1.8 s、amp 0.5、窗 8192）：4x=0.345 / 2x=0.004 / 3x=0.002 / 10x=0.033
-    {
-      const modalWet = renderMarimbaPluck([0, MARIMBA_DECAY, 0.6, 0.5, 1, 1], MARIMBA_RATE * 2, 0.5, 220);
-      const modalStart = firstNonZero(modalWet);
-      const modalWindow = 8192;
-      const base = modalStart >= 0
-        ? goertzelAmplitude(modalWet, modalStart, modalWindow, 220, MARIMBA_RATE)
-        : 0;
-      check('箱琴：模态结构能测到基频分量', modalStart >= 0 && base > 1e-4,
-        'start=' + modalStart + ' base=' + base.toExponential(3));
-      const ratio = (frequency) => (base > 0
-        ? goertzelAmplitude(modalWet, modalStart, modalWindow, frequency, MARIMBA_RATE) / base
-        : 0);
-      const second = ratio(440);
-      const third = ratio(660);
-      const quint = ratio(880);
-      const tenth = ratio(2200);
-      check('箱琴：五次泛音（4×f0）落在基频的 0.25–0.60', quint >= 0.25 && quint <= 0.60, 'quint=' + quint.toFixed(3));
-      check('箱琴：二次泛音（2×f0）< 基频的 0.05', second < 0.05, 'second=' + second.toFixed(3));
-      check('箱琴：三次泛音（3×f0）< 基频的 0.05', third < 0.05, 'third=' + third.toFixed(3));
-      check('箱琴：十分音（10×f0）< 基频的 0.10', tenth < 0.10, 'tenth=' + tenth.toFixed(3));
-    }
-
-    // 规格 §8.11 力度动态：输入幅度 0.1 与 0.4（4 倍），湿声峰值之比 > 1.4
-    // 实测（新模型，decay 1.8 s）：soft=0.2652 / loud=0.4056 → 比 1.529
-    //（延音修复把低力度也抬起来了：VELOCITY_LEVEL_FLOOR 0.30 → 0.50，
-    //  轻拨时槌击噪声占比更大，峰值比由旧模型的 1.966 降到 1.529）
-    {
-      const softWet = renderMarimbaPluck([0, MARIMBA_DECAY, 0.6, 0.5, 1, 1], MARIMBA_RATE, 0.1, 220);
-      const loudWet = renderMarimbaPluck([0, MARIMBA_DECAY, 0.6, 0.5, 1, 1], MARIMBA_RATE, 0.4, 220);
-      const softPeak = peakAmplitude(softWet);
-      const loudPeak = peakAmplitude(loudWet);
-      check('箱琴：力度动态（4 倍输入 → 湿声峰值 > 1.4 倍）', loudPeak > softPeak * 1.4,
-        'soft=' + softPeak.toFixed(4) + ' loud=' + loudPeak.toFixed(4)
-        + ' ratio=' + (softPeak > 0 ? (loudPeak / softPeak).toFixed(3) : 'n/a'));
-    }
-
-    // 规格 §8.12 五次泛音余音：decay = 2.5 s 时，起音后 300 ms 的 880 Hz 幅度 > 起音的 25%
-    // 实测（新模型，decay 2.5 s）：onset=6.351e-2 → later=3.345e-2 → 52.7%
-    //（旧模型同口径只有 34.5%，延音修复后余音里的五次泛音保持得更好）
-    {
-      const decayWet = renderMarimbaPluck([0, 2.5, 0.6, 0.5, 1, 1], MARIMBA_RATE * 2, 0.5, 220);
-      const decayStart = firstNonZero(decayWet);
-      const onset = decayStart >= 0 ? goertzelAmplitude(decayWet, decayStart, 2048, 880, MARIMBA_RATE) : 0;
-      const later = decayStart >= 0
-        ? goertzelAmplitude(decayWet, decayStart + Math.round(MARIMBA_RATE * 0.3), 2048, 880, MARIMBA_RATE)
-        : 0;
-      check('箱琴：五次泛音在起音后 300 ms 仍 > 起音幅度的 25%', onset > 0 && later / onset > 0.25,
-        'onset=' + onset.toExponential(3) + ' later=' + later.toExponential(3)
-        + ' ratio=' + (onset > 0 ? (later / onset * 100).toFixed(1) : 'n/a') + '%');
-    }
-
-    // 延音修复（用户反馈「延音没了」）：尾音由高次模态接管，而不是塌成基频正弦。
-    // 高次模态的衰减系数比基频大（PARTIAL_DECAY_FACTOR [1.0, 1.30, 1.10]），
-    // 因此尾音阶段五次泛音（880 Hz）应当反过来强过基频（220 Hz）。
-    // 实测（新模型，decay 1.8 s、amp 0.5）：
-    //   t+1000 ms：1x=2.945e-3 4x=3.231e-3 → 4x/1x = 1.097
-    //   t+1500 ms：1x=4.370e-4 4x=7.353e-4 → 4x/1x = 1.683
-    {
-      const tailWet = renderMarimbaPluck([0, MARIMBA_DECAY, 0.6, 0.5, 1, 1], MARIMBA_RATE * 3, 0.5, 220);
-      const tailStart = firstNonZero(tailWet);
-      const at = (ms) => tailStart + Math.round(MARIMBA_RATE * ms / 1000);
-      const tailAmp = (ms, frequency) => goertzelAmplitude(tailWet, at(ms), 2048, frequency, MARIMBA_RATE);
-      const takeover1000 = tailAmp(1000, 880) / tailAmp(1000, 220);
-      const takeover1500 = tailAmp(1500, 880) / tailAmp(1500, 220);
-      check('箱琴：尾音阶段五次泛音接管（起音后 1000 ms，4x ≥ 1x）',
-        takeover1000 >= 1.0,
-        '4x=' + tailAmp(1000, 880).toExponential(3) + ' 1x=' + tailAmp(1000, 220).toExponential(3)
-        + ' ratio=' + takeover1000.toFixed(3));
-      check('箱琴：尾音接管随时间增强（起音后 1500 ms，4x ≥ 1.3×1x）',
-        takeover1500 >= 1.3,
-        '4x=' + tailAmp(1500, 880).toExponential(3) + ' 1x=' + tailAmp(1500, 220).toExponential(3)
-        + ' ratio=' + takeover1500.toFixed(3));
-    }
-
-    // 五次泛音的衰减不比基频快：T60(4x) ≥ T60(1x)（真实马林巴的四次/十分音比基频振铃更久）
-    // 实测（新模型，decay 1.8 s、amp 0.5、跳距 25 ms、窗 2048）：
-    //   T60(1x)=1.879 s  T60(4x)=2.404 s → 比 1.279
-    {
-      const t60Wet = renderMarimbaPluck([0, MARIMBA_DECAY, 0.6, 0.5, 1, 1], MARIMBA_RATE * 3, 0.5, 220);
-      const t60Start = firstNonZero(t60Wet);
-      const envBase = amplitudeEnvelope(t60Wet, t60Start, 220, MARIMBA_RATE, 25, 2048);
-      const envQuint = amplitudeEnvelope(t60Wet, t60Start, 880, MARIMBA_RATE, 25, 2048);
-      const t60Base = estimateT60(envBase, envBase.length ? envBase[0][1] : 0);
-      const t60Quint = estimateT60(envQuint, envQuint.length ? envQuint[0][1] : 0);
-      check('箱琴：五次泛音 T60 ≥ 基频 T60（尾音由高次模态接管）',
-        t60Quint >= t60Base,
-        'T60(1x)=' + t60Base.toFixed(3) + 's T60(4x)=' + t60Quint.toFixed(3) + 's'
-        + ' ratio=' + (t60Base > 0 ? (t60Quint / t60Base).toFixed(3) : 'n/a'));
-      check('箱琴：基频 T60 ≈ 衰减参数（1.8 s）',
-        Math.abs(t60Base - MARIMBA_DECAY) / MARIMBA_DECAY < 0.15,
-        'T60(1x)=' + t60Base.toFixed(3) + 's decay=' + MARIMBA_DECAY + 's');
-    }
-
-    // 余音长度：声部结束判定改为「所有模态都低于阈值」，余音不应早于基频 T60 被截断
-    // 实测（新模型，decay 1.8 s、amp 0.5）：末非零采样 152334（首非零 2575）→ 余音时长 3.120 s
-    //（基频 T60 为 1.879 s，余音一直拖到约 3.1 s 才收干净）
-    {
-      const lengthWet = renderMarimbaPluck([0, MARIMBA_DECAY, 0.6, 0.5, 1, 1], MARIMBA_RATE * 4, 0.5, 220);
-      const lengthStart = firstNonZero(lengthWet);
-      const lengthEnd = lastNonZero(lengthWet);
-      const tailSeconds = lengthStart >= 0 && lengthEnd > lengthStart
-        ? (lengthEnd - lengthStart) / MARIMBA_RATE
-        : 0;
-      const envBase = amplitudeEnvelope(lengthWet, lengthStart, 220, MARIMBA_RATE, 25, 2048);
-      const t60Base = estimateT60(envBase, envBase.length ? envBase[0][1] : 0);
-      check('箱琴：余音不早于基频 T60 结束（声部未被提前截断）',
-        tailSeconds >= t60Base && tailSeconds > 0,
-        'tail=' + tailSeconds.toFixed(3) + 's T60(1x)=' + t60Base.toFixed(3) + 's');
-    }
-
-    // 移调：±12 半音应改变基频（用 Goertzel 频域峰值测量；
-    // 过零间隔中位数在新模型下会把 440 Hz 误判成 842 Hz，不能用）
-    // 实测（新模型，decay 1.8 s）：+12 → 440.40 Hz（1.57 音分），−12 → 110.10 Hz（1.57 音分）
-    {
-      const upWet = renderMarimba([12, MARIMBA_DECAY, 0.6, 0.5, 1, 1], 12000);
-      const downWet = renderMarimba([-12, MARIMBA_DECAY, 0.6, 0.5, 1, 1], 12000);
-      const upStart = firstNonZero(upWet);
-      const downStart = firstNonZero(downWet);
-      const upHz = upStart >= 0 ? estimatePitch(upWet, upStart, 8192, 440, 10, MARIMBA_RATE) : 0;
-      const downHz = downStart >= 0 ? estimatePitch(downWet, downStart, 8192, 110, 10, MARIMBA_RATE) : 0;
-      const upCents = upHz > 0 ? Math.abs(1200 * Math.log2(upHz / 440)) : Infinity;
-      const downCents = downHz > 0 ? Math.abs(1200 * Math.log2(downHz / 110)) : Infinity;
-      check('箱琴：移调 +12 半音后基频 ≈ 440 Hz（误差 < 5 音分）', upCents < 5,
-        'hz=' + upHz.toFixed(3) + ' cents=' + upCents.toFixed(2));
-      check('箱琴：移调 −12 半音后基频 ≈ 110 Hz（误差 < 5 音分）', downCents < 5,
-        'hz=' + downHz.toFixed(3) + ' cents=' + downCents.toFixed(2));
-    }
   }
 
   // 新 delay 实例不继承尾巴
