@@ -992,7 +992,7 @@ const Map<String, _EffectSpec> _effectCatalog = <String, _EffectSpec>{
   ]),
   'marimba': _EffectSpec('marimba', '箱琴 Marimba', <_ParameterSpec>[
     _ParameterSpec('移调', -12, 12, 0, '半音'),
-    _ParameterSpec('衰减', 0.2, 4, 1.2, 's'),
+    _ParameterSpec('衰减', 0.2, 4, 1.8, 's'),
     _ParameterSpec('音色', 0, 1, 0.6, ''),
     _ParameterSpec('触发', 0, 1, 0.5, ''),
     _ParameterSpec('干湿比', 0, 1, 1, ''),

@@ -419,24 +419,42 @@
     //     权威规格：docs/marimba_effect_spec.md（与 C++ 内核共用同一份）
     // ---------------------------------------------------------------------------
 
-    /** 分音数量。 */
-    const MARIMBA_PARTIAL_COUNT = 5;
+    /**
+     * 分音数量。真实马林巴琴键的振动模态是「基频 + 五次泛音（quint）+ 十分音」，
+     * 二、三次泛音被琴键调音抑制——这正是它听起来像木琴、而不是像吉他或管风琴的关键。
+     */
+    const MARIMBA_PARTIAL_COUNT = 3;
     /** 同时发声的声部数量。 */
     const MARIMBA_VOICE_COUNT = 4;
-    /** 分音频率比。 */
-    const MARIMBA_PARTIAL_RATIO = [1.0, 2.0, 3.0, 4.0, 6.0];
+    /** 分音频率比（基频 / 五次泛音 / 十分音）。 */
+    const MARIMBA_PARTIAL_RATIO = [1.0, 4.0, 10.0];
+    /** 分音微失谐（相对频率比；真实琴键的模态并非严格整数倍）。 */
+    const MARIMBA_PARTIAL_DETUNE = [0.0, 0.0012, -0.0030];
     /** 分音基值（音色 = 0 时的幅度）。 */
-    const MARIMBA_PARTIAL_BASE = [1.0, 0.06, 0.03, 0.05, 0.0];
+    const MARIMBA_PARTIAL_BASE = [1.0, 0.22, 0.0];
     /** 分音音色增量（音色 = 1 时额外叠加的幅度）。 */
-    const MARIMBA_PARTIAL_DELTA = [0.0, 0.10, 0.12, 0.30, 0.07];
-    /** 分音衰减系数（相对基频时间常数）。 */
-    const MARIMBA_PARTIAL_DECAY_FACTOR = [1.0, 0.55, 0.42, 0.30, 0.22];
+    const MARIMBA_PARTIAL_DELTA = [0.0, 0.38, 0.08];
+    /**
+     * 分音衰减系数（相对基频时间常数）。
+     * 真实马林巴琴键的基频模态被琴键绳（节点）阻尼，衰减最快；四次泛音（quint）与
+     * 十分音这两个横向模态振铃更久——正是这层「余音」让马林巴听起来像马林巴而不是
+     * 像一段正弦波。因此高次模态的时间常数必须比基频长。
+     */
+    const MARIMBA_PARTIAL_DECAY_FACTOR = [1.0, 1.30, 1.10];
     /** 衰减参数（−60 dB 时间）→ 基频时间常数的换算系数 1 / ln(1000)。 */
     const MARIMBA_DECAY_TAU_BASE = 1.0 / Math.log(1000.0);
     /** 单声部分音整体增益（槌击噪声不乘该系数）。 */
-    const MARIMBA_VOICE_GAIN = 0.20;
+    const MARIMBA_VOICE_GAIN = 0.30;
+    /** 力度 → 音量映射下限（level = 下限 + (1 − 下限) × 力度）。 */
+    const MARIMBA_VELOCITY_LEVEL_FLOOR = 0.50;
     /** 槌击噪声初始增益（clickAmp 初值 = 该值 × 力度）。 */
-    const MARIMBA_CLICK_GAIN = 0.08;
+    const MARIMBA_CLICK_GAIN = 0.09;
+    /** 槌击噪声低通截止频率基准（× 采样率）。 */
+    const MARIMBA_CLICK_CUTOFF_BASE = 0.10;
+    /** 槌击噪声低通截止频率的音色增量（× 采样率；音色越亮槌头越硬，冲击越脆）。 */
+    const MARIMBA_CLICK_CUTOFF_TONE = 0.25;
+    /** 槌击噪声衰减时间常数（秒）。 */
+    const MARIMBA_CLICK_DECAY_TAU = 0.006;
     /** 声部结束阈值。 */
     const MARIMBA_VOICE_END_LEVEL = 1e-4;
     /** 捕获窗口 RMS 下限。 */
@@ -449,8 +467,8 @@
     const MARIMBA_ENERGY_RATIO = 1.6;
     /** 重新武装条件：短时能量回落到长时能量的该倍数以内后，才允许检测下一次起音。 */
     const MARIMBA_REARM_RATIO = 1.02;
-    /** 力度换算参考幅度。 */
-    const MARIMBA_VELOCITY_REFERENCE = 0.30;
+    /** 力度换算参考幅度（捕获窗口峰值 / 该值 = 力度，超过 1.0 时截断）。 */
+    const MARIMBA_VELOCITY_REFERENCE = 0.45;
     /** 力度上下限。 */
     const MARIMBA_VELOCITY_FLOOR = 0.25;
     const MARIMBA_VELOCITY_CEILING = 1.0;
@@ -510,10 +528,9 @@
             this.fastRelease = Math.exp(-1.0 / (rate * 0.010));
             this.shortAlpha = 1 - Math.exp(-1.0 / (rate * 0.006));
             this.longAlpha = 1 - Math.exp(-1.0 / (rate * 0.060));
-            this.clickAlpha = 1 - Math.exp(-TWO_PI * 0.20);
-            this.clickDecay = Math.exp(-1.0 / (rate * 0.008));
+            this.clickDecay = Math.exp(-1.0 / (rate * MARIMBA_CLICK_DECAY_TAU));
             this.lastDecay = -1;
-            this.updateDecay(1.2);
+            this.updateDecay(1.8);
             for (const voice of this.voices) {
                 voice.active = false;
                 voice.age = 0;
@@ -567,10 +584,14 @@
             voice.age = this.nextAge++;
             voice.clickAmp = MARIMBA_CLICK_GAIN * velocity;
             voice.clickLp = 0;
+            // 力度映射到整体音量：弱拨仍有轻微存在感，强拨明显更响。
+            const level = MARIMBA_VELOCITY_LEVEL_FLOOR
+                + (1.0 - MARIMBA_VELOCITY_LEVEL_FLOOR) * velocity;
             for (let p = 0; p < MARIMBA_PARTIAL_COUNT; ++p) {
                 voice.phase[p] = 0;
-                voice.step[p] = TWO_PI * frequency * MARIMBA_PARTIAL_RATIO[p] / this.rate;
-                voice.amp[p] = 1.0;
+                voice.step[p] = TWO_PI * frequency * MARIMBA_PARTIAL_RATIO[p]
+                    * (1.0 + MARIMBA_PARTIAL_DETUNE[p]) / this.rate;
+                voice.amp[p] = level;
             }
         }
 
@@ -693,6 +714,9 @@
             // 步骤 C：声部合成（模态加法合成 + 槌击噪声）。
             const noise = this.nextNoise();
             const tone = values[2];
+            // 槌击噪声亮度随音色变化：音色越大槌头越硬，冲击越脆。
+            const clickAlpha = 1.0 - Math.exp(-TWO_PI
+                * (MARIMBA_CLICK_CUTOFF_BASE + MARIMBA_CLICK_CUTOFF_TONE * tone));
             let wet = 0;
             for (const voice of this.voices) {
                 if (!voice.active)
@@ -706,11 +730,20 @@
                         * Math.sin(voice.phase[p]);
                     voice.amp[p] *= this.decayCoef[p];
                 }
-                voice.clickLp += this.clickAlpha * (noise - voice.clickLp);
+                voice.clickLp += clickAlpha * (noise - voice.clickLp);
                 const click = (noise - voice.clickLp) * voice.clickAmp;
                 voice.clickAmp *= this.clickDecay;
                 wet += sum * MARIMBA_VOICE_GAIN + click;
-                if (voice.amp[0] < MARIMBA_VOICE_END_LEVEL && voice.clickAmp < MARIMBA_VOICE_END_LEVEL)
+                // 结束判定必须看全部模态：四次 / 十分音比基频振铃更久，
+                // 只看基频会在余音还在响的时候就把声部掐掉（听起来像「延音没了」）。
+                let audible = false;
+                for (let p = 0; p < MARIMBA_PARTIAL_COUNT; ++p) {
+                    if (voice.amp[p] >= MARIMBA_VOICE_END_LEVEL) {
+                        audible = true;
+                        break;
+                    }
+                }
+                if (!audible && voice.clickAmp < MARIMBA_VOICE_END_LEVEL)
                     voice.active = false;
             }
             return wet;
@@ -836,7 +869,7 @@
                     model: -1,
                     parameters: [
                         { id: 'transpose', name: '移调', min: -12, max: 12, initial: 0, unit: '半音' },
-                        { id: 'decay', name: '衰减', min: 0.2, max: 4, initial: 1.2, unit: 's' },
+                        { id: 'decay', name: '衰减', min: 0.2, max: 4, initial: 1.8, unit: 's' },
                         { id: 'tone', name: '音色', min: 0, max: 1, initial: 0.6, unit: '' },
                         { id: 'sensitivity', name: '触发', min: 0, max: 1, initial: 0.5, unit: '' },
                         { id: 'mix', name: '干湿比', min: 0, max: 1, initial: 1, unit: '' },

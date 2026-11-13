@@ -25,7 +25,15 @@
  *  12. 移调：单次 0 → +12 切换无爆音；湿声延迟落在 [D/2, 1.5D]；两个实例互不影响
  *  13. 箱琴：拨弦后约 53 ms 出现 220±5 音分的木琴音；干湿比 = 0 时干声零附加延迟；输出 = 0 时静音
  *  14. 箱琴：移调 ±12 半音改变基频；衰减改变余音长度；音色改变分音配比
+ *      （13 / 14 的基频用 Goertzel 频域峰值搜索测量：新模型下五次泛音很强，
+ *        零交叉间隔中位数会把它带偏，曾把 220 Hz 误判为 533 Hz）
  *  15. 箱琴：两个独立实例输出完全一致（状态不共享）
+ *  16. 箱琴：模态结构符合木琴（五次泛音落在基频的 0.25–0.60，二、三次泛音 < 0.05，十分音 < 0.10）
+ *  17. 箱琴：力度动态（输入幅度差 4 倍 → 湿声峰值差 > 1.4 倍）
+ *  18. 箱琴：五次泛音余音 300 ms 后仍 > 起音的 25%（余音不塌成正弦）
+ *  19. 箱琴：尾音由五次泛音接管（1.1 s 处五次泛音强于基频，真实马林巴的高次模态余音更长）
+ *  20. 箱琴：五次泛音的衰减比基频慢（0.3 s → 1.0 s 的衰减比更大）
+ *  21. 箱琴：默认衰减 1.8 s；振铃中的声部不会在基频消失时被提前截断
  *
  * 附加（不计入上面 12 项）：worklet 消息协议的越界保护与电平上报自检。
  */
@@ -153,6 +161,24 @@ function pluckInput (rate, frequency, amplitude) {
     };
 }
 
+/**
+ * Goertzel 幅度：频率 frequency 在 [start, start+count) 上的幅度估计。
+ * 用于测量木琴湿声的模态结构（基频 / 五次泛音 / 十分音），
+ * 真实马林巴琴键只有这三个模态，二、三次泛音必须基本不存在。
+ */
+function goertzel (channel, start, count, frequency, rate) {
+    const coeff = 2 * Math.cos(2 * Math.PI * frequency / rate);
+    let s1 = 0;
+    let s2 = 0;
+    for (let i = 0; i < count; ++i) {
+        const s0 = channel[start + i] + coeff * s1 - s2;
+        s2 = s1;
+        s1 = s0;
+    }
+    const power = s1 * s1 + s2 * s2 - coeff * s1 * s2;
+    return Math.sqrt(Math.max(0, power)) / count;
+}
+
 /** 首个非零采样下标（找不到返回 -1）。 */
 function firstNonZero (buffer, channel) {
     for (let i = 0; i < buffer[channel].length; ++i) {
@@ -231,6 +257,35 @@ function maxAdjacentDelta (buffer, channel, start, count) {
             max = delta;
     }
     return max;
+}
+
+/**
+ * 频域基频估计：在 [low, high] 内用 Goertzel 扫描幅度峰值。
+ *
+ * 木琴湿声的五次泛音（quint，880 Hz）幅度接近基频的一半，零交叉间隔中位数会被它带偏
+ * （实测 220 Hz 被测成 533 Hz）。频域峰值搜索直接找最强谱线，不受过零点密度影响。
+ */
+function estimatePitchSpectral (buffer, channel, start, count, low, high, rate) {
+    let bestFrequency = 0;
+    let bestMagnitude = -1;
+    for (let frequency = low; frequency <= high; frequency += 2) {
+        const magnitude = goertzel(buffer[channel], start, count, frequency, rate);
+        if (magnitude > bestMagnitude) {
+            bestMagnitude = magnitude;
+            bestFrequency = frequency;
+        }
+    }
+    // 在粗扫峰值附近细化到 0.1 Hz。
+    for (let frequency = bestFrequency - 2; frequency <= bestFrequency + 2; frequency += 0.1) {
+        if (frequency <= 0)
+            continue;
+        const magnitude = goertzel(buffer[channel], start, count, frequency, rate);
+        if (magnitude > bestMagnitude) {
+            bestMagnitude = magnitude;
+            bestFrequency = frequency;
+        }
+    }
+    return bestFrequency;
 }
 
 // ---------------------------------------------------------------------------
@@ -540,7 +595,7 @@ testCase('13. 箱琴：拨弦后约 53 ms 出现 220±5 音分的木琴音 / mix
     const startMs = start / rate * 1000;
     assertTrue(startMs >= 45 && startMs <= 90,
         `箱琴：音符应落在起音后约 53 ms（捕获窗口），实际 ${startMs.toFixed(1)} ms`);
-    const hz = estimatePitchFrequency(wet, 0, start + Math.floor(rate * 0.1), 8192);
+    const hz = estimatePitchSpectral(wet, 0, start + Math.floor(rate * 0.1), 8192, 100, 1200, rate);
     const cents = Math.abs(1200 * Math.log2(hz / 220));
     assertTrue(cents < 5,
         `箱琴：输出基频应接近 220 Hz（±5 音分），实际 ${hz.toFixed(2)} Hz（${cents.toFixed(2)} 音分）`);
@@ -567,10 +622,10 @@ testCase('14. 箱琴：移调改变音高 / 衰减改变余音长度 / 音色改
 
     // 移调 +12 半音 → 基频翻倍；-12 半音 → 减半。
     const up = renderMarimba([12, 1.2, 0.6, 0.5, 1, 0.8], rate, samples, input);
-    const upHz = estimatePitchFrequency(up, 0, start + Math.floor(rate * 0.1), 8192);
+    const upHz = estimatePitchSpectral(up, 0, start + Math.floor(rate * 0.1), 8192, 200, 1200, rate);
     assertNear(upHz, 440, 440 * 0.05, '箱琴：移调 +12 半音后的基频');
     const down = renderMarimba([-12, 1.2, 0.6, 0.5, 1, 0.8], rate, samples, input);
-    const downHz = estimatePitchFrequency(down, 0, start + Math.floor(rate * 0.1), 8192);
+    const downHz = estimatePitchSpectral(down, 0, start + Math.floor(rate * 0.1), 8192, 60, 600, rate);
     assertNear(downHz, 110, 110 * 0.05, '箱琴：移调 -12 半音后的基频');
 
     // 衰减：0.2 s 与 4 s 在 1.2 s 处的余音差异明显。
@@ -597,6 +652,100 @@ testCase('15. 箱琴：两个独立实例输出完全一致（状态不共享）
     const second = renderMarimba([0, 1.2, 0.6, 0.5, 1, 0.8], rate, samples, input);
     assertEqual(difference(first, second), 0,
         '箱琴：两个独立实例输出应完全一致（不共享状态）');
+});
+
+testCase('16. 箱琴：模态结构符合木琴（五次泛音在、二三次泛音不在）', () => {
+    const rate = 48000;
+    const samples = rate * 2;
+    // 干湿比 = 1、输出 = 1 → 只剩木琴湿声，便于直接测频谱。
+    const wet = renderMarimba([0, 1.2, 0.6, 0.5, 1, 1], rate, samples, pluckInput(rate, 220, 0.5));
+    const start = firstNonZero(wet, 0);
+    assertTrue(start >= 0, '箱琴：拨弦后应发声');
+    const window = 8192;
+    const base = goertzel(wet[0], start, window, 220, rate);
+    assertTrue(base > 1e-4, `箱琴：应能测到基频分量，实际 ${base}`);
+    const quint = goertzel(wet[0], start, window, 880, rate) / base;
+    const second = goertzel(wet[0], start, window, 440, rate) / base;
+    const third = goertzel(wet[0], start, window, 660, rate) / base;
+    const tenth = goertzel(wet[0], start, window, 2200, rate) / base;
+    // 真实马林巴琴键：基频 + 五次泛音（quint）+ 十分音，二、三次泛音被调音抑制。
+    assertTrue(quint >= 0.25 && quint <= 0.60,
+        `箱琴：五次泛音应落在基频的 0.25–0.60，实际 ${quint.toFixed(3)}`);
+    assertTrue(second < 0.05,
+        `箱琴：二次泛音应基本不存在（< 基频的 0.05），实际 ${second.toFixed(3)}`);
+    assertTrue(third < 0.05,
+        `箱琴：三次泛音应基本不存在（< 基频的 0.05），实际 ${third.toFixed(3)}`);
+    assertTrue(tenth < 0.10,
+        `箱琴：十分音应弱于基频的 0.10，实际 ${tenth.toFixed(3)}`);
+});
+
+testCase('17. 箱琴：力度动态（输入幅度差 4 倍 → 湿声峰值差 > 1.4 倍）', () => {
+    const rate = 48000;
+    const samples = rate;
+    const soft = renderMarimba([0, 1.2, 0.6, 0.5, 1, 1], rate, samples, pluckInput(rate, 220, 0.1));
+    const loud = renderMarimba([0, 1.2, 0.6, 0.5, 1, 1], rate, samples, pluckInput(rate, 220, 0.4));
+    const softPeak = magnitude(soft, 0, 0, samples);
+    const loudPeak = magnitude(loud, 0, 0, samples);
+    assertTrue(loudPeak > softPeak * 1.4,
+        `箱琴：重拨应明显更响（实际 ${loudPeak.toFixed(4)} vs ${softPeak.toFixed(4)}）`);
+});
+
+testCase('18. 箱琴：五次泛音余音 300 ms 后仍保留（不塌成正弦）', () => {
+    const rate = 48000;
+    const samples = rate * 2;
+    const wet = renderMarimba([0, 2.5, 0.6, 0.5, 1, 1], rate, samples, pluckInput(rate, 220, 0.5));
+    const start = firstNonZero(wet, 0);
+    assertTrue(start >= 0, '箱琴：拨弦后应发声');
+    const onset = goertzel(wet[0], start, 2048, 880, rate);
+    const later = goertzel(wet[0], start + Math.floor(rate * 0.3), 2048, 880, rate);
+    assertTrue(later / onset > 0.25,
+        `箱琴：五次泛音在 300 ms 后应仍有起音时的 25% 以上（实际 ${(later / onset * 100).toFixed(1)}%）`);
+});
+
+testCase('19. 箱琴：尾音由五次泛音接管（高次模态余音更长）', () => {
+    const rate = 48000;
+    const samples = rate * 2;
+    // 默认衰减 1.8 s（真实马林巴的低音区琴键余音约 2 s）。
+    const wet = renderMarimba([0, 1.8, 0.6, 0.5, 1, 1], rate, samples, pluckInput(rate, 220, 0.5));
+    const start = firstNonZero(wet, 0);
+    assertTrue(start >= 0, '箱琴：拨弦后应发声');
+    const window = 4096;
+    const tail = start + Math.floor(rate * 1.1);
+    const base = goertzel(wet[0], tail, window, 220, rate);
+    const quint = goertzel(wet[0], tail, window, 880, rate);
+    assertTrue(quint > base,
+        `箱琴：1.1 s 处五次泛音应强于基频（尾音由振铃模态接管），实际 4x=${quint.toExponential(3)} 1x=${base.toExponential(3)}`);
+});
+
+testCase('20. 箱琴：五次泛音的衰减比基频慢（余音不塌成正弦）', () => {
+    const rate = 48000;
+    const samples = rate * 2;
+    const wet = renderMarimba([0, 1.8, 0.6, 0.5, 1, 1], rate, samples, pluckInput(rate, 220, 0.5));
+    const start = firstNonZero(wet, 0);
+    assertTrue(start >= 0, '箱琴：拨弦后应发声');
+    const window = 4096;
+    const at = (seconds, frequency) =>
+        goertzel(wet[0], start + Math.floor(rate * seconds), window, frequency, rate);
+    // 0.3 s → 1.0 s 的保留比：五次泛音必须比基频衰减得慢。
+    const quintRatio = at(1.0, 880) / at(0.3, 880);
+    const baseRatio = at(1.0, 220) / at(0.3, 220);
+    assertTrue(quintRatio > baseRatio,
+        `箱琴：五次泛音应比基频衰减慢（实际保留比 ${quintRatio.toFixed(3)} vs 基频 ${baseRatio.toFixed(3)}）`);
+});
+
+testCase('21. 箱琴：默认衰减 1.8 s；振铃中的声部不被提前截断', () => {
+    const definition = worklet.createEffectDefinition('marimba');
+    const decay = definition.parameters.find(item => item.id === 'decay');
+    assertNear(decay.initial, 1.8, 1e-6, '箱琴：默认衰减应为 1.8 s');
+    const rate = 48000;
+    const samples = rate * 3;
+    const wet = renderMarimba([0, 1.8, 0.6, 0.5, 1, 1], rate, samples, pluckInput(rate, 220, 0.5));
+    const start = firstNonZero(wet, 0);
+    assertTrue(start >= 0, '箱琴：拨弦后应发声');
+    // 2.5 s 处基频包络已低于声部结束阈值，五次泛音仍在振铃：声音不能被提前掐断。
+    const tail = goertzel(wet[0], start + Math.floor(rate * 2.5), 4096, 880, rate);
+    assertTrue(tail > 1e-8,
+        `箱琴：2.5 s 处仍应保留五次泛音余音（声部不应被提前截断），实际 ${tail.toExponential(3)}`);
 });
 
 // ---------------------------------------------------------------------------

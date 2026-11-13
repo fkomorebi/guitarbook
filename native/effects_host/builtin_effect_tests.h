@@ -338,7 +338,7 @@ inline void testBuiltinDsp() {
         requireZh(parameters.size() == 6 && marimba.getParameters().size() == 6, "箱琴参数数量与规格不一致");
         const float minimums[6] = {-12.0f, 0.2f, 0.0f, 0.0f, 0.0f, 0.0f};
         const float maximums[6] = {12.0f, 4.0f, 1.0f, 1.0f, 1.0f, 1.0f};
-        const float initials[6] = {0.0f, 1.2f, 0.6f, 0.5f, 1.0f, 0.8f};
+        const float initials[6] = {0.0f, 1.8f, 0.6f, 0.5f, 1.0f, 0.8f};
         for (int i = 0; i < 6; ++i) {
             auto* parameter = parameters[i];
             requireZh(std::abs(parameter->range.start - minimums[i]) < 1e-6f
@@ -458,6 +458,121 @@ inline void testBuiltinDsp() {
         const auto reference = renderMarimba(8192, {{5, 1.0f}});
         requireZh(difference(reference, renderMarimba(8192, {{5, 1.0f}})) == 0, "箱琴效果器实例间共享状态");
         requireZh(difference(reference, renderMarimba(8192, {{0, 7.0f}, {5, 1.0f}})) > 1, "箱琴参数没有生效");
+    }
+
+    // ===========================================================================
+    // 箱琴声学模型：规格 §8 第 10–12 条（模态结构 / 力度动态 / 五次泛音余音）
+    // ===========================================================================
+    // 拨弦信号：指定幅度的 220 Hz 正弦 + 5 ms 起音斜坡（与网页端 tool/effects_worklet_test.js 的 pluckInput 一致）。
+    // 干湿比 = 1、输出增益 = 1，因此输出就是未经缩放的湿声。
+    const auto renderMarimbaPluck = [&midi](int samples, float amplitude, float decay) {
+        BuiltinEffect marimba("marimba");
+        marimba.setParameterValue(1, decay);  // 衰减
+        marimba.setParameterValue(2, 0.6f);   // 音色
+        marimba.setParameterValue(3, 0.5f);   // 灵敏度
+        marimba.setParameterValue(4, 1.0f);   // 干湿比 = 1：只测湿声
+        marimba.setParameterValue(5, 1.0f);   // 输出增益 = 1：不缩放
+        marimba.prepareToPlay(48000, 512);
+        juce::AudioBuffer<float> audio(2, samples);
+        for (int ch = 0; ch < 2; ++ch)
+            for (int i = 0; i < samples; ++i) {
+                const double t = i / 48000.0;
+                const double envelope = t < 0.005 ? t / 0.005 : 1.0;
+                audio.setSample(ch, i, static_cast<float>(amplitude * envelope
+                    * std::sin(t * 2 * juce::MathConstants<double>::pi * 220.0)));
+            }
+        marimba.processBlock(audio, midi);
+        return audio;
+    };
+    // Goertzel 单频幅度（与网页端 goertzel 定义一致）：sqrt(power) / 窗长。
+    const auto goertzel = [](const juce::AudioBuffer<float>& audio, int start, int count, double frequency) {
+        const double coefficient = 2.0 * std::cos(2.0 * juce::MathConstants<double>::pi * frequency / 48000.0);
+        double s1 = 0.0;
+        double s2 = 0.0;
+        for (int i = 0; i < count; ++i) {
+            const double s0 = static_cast<double>(audio.getSample(0, start + i)) + coefficient * s1 - s2;
+            s2 = s1;
+            s1 = s0;
+        }
+        const double power = s1 * s1 + s2 * s2 - coefficient * s1 * s2;
+        return std::sqrt(std::max(0.0, power)) / count;
+    };
+    // 带数值信息的断言（失败时可直接看出实测值）。
+    const auto requireMarimbaZh = [](bool condition, const juce::String& message) {
+        if (!condition) throw message;
+    };
+    // §8-10 模态结构：真实马林巴琴键 = 基频 + 五次泛音 + 十分音，没有二 / 三次泛音。
+    {
+        const auto audio = renderMarimbaPluck(48000 * 2, 0.5f, 1.2f);
+        const int start = firstNoteSample(audio);
+        requireMarimbaZh(start > 0, "箱琴模态测试没有捕获到音符");
+        const double fundamental = goertzel(audio, start, 8192, 220.0);
+        requireMarimbaZh(fundamental > 1e-5, "箱琴模态测试基频幅度过小");
+        const double quint = goertzel(audio, start, 8192, 880.0) / fundamental;
+        const double second = goertzel(audio, start, 8192, 440.0) / fundamental;
+        const double third = goertzel(audio, start, 8192, 660.0) / fundamental;
+        const double tenth = goertzel(audio, start, 8192, 2200.0) / fundamental;
+        requireMarimbaZh(quint > 0.25 && quint < 0.60,
+            "箱琴五次泛音相对基频幅度应在 0.25–0.60，实际 " + juce::String(quint, 4));
+        requireMarimbaZh(second < 0.05,
+            "箱琴出现了二次泛音（真实琴键没有），相对基频 " + juce::String(second, 4));
+        requireMarimbaZh(third < 0.05,
+            "箱琴出现了三次泛音（真实琴键没有），相对基频 " + juce::String(third, 4));
+        requireMarimbaZh(tenth < 0.10,
+            "箱琴十分音相对基频过强，实际 " + juce::String(tenth, 4));
+    }
+    // §8-11 力度动态：输入幅度差 4 倍，湿声峰值必须明显更大（力度要真的影响音量）。
+    {
+        const auto soft = renderMarimbaPluck(48000, 0.1f, 1.2f);
+        const auto loud = renderMarimbaPluck(48000, 0.4f, 1.2f);
+        const double softPeak = static_cast<double>(soft.getMagnitude(0, 48000));
+        const double loudPeak = static_cast<double>(loud.getMagnitude(0, 48000));
+        requireMarimbaZh(softPeak > 0.0 && loudPeak > 0.0, "箱琴力度测试没有产生输出");
+        requireMarimbaZh(loudPeak / softPeak > 1.4,
+            "箱琴力度动态不足：输入 4 倍，湿声峰值应超过 1.4 倍，实际 "
+                + juce::String(loudPeak / softPeak, 4) + " 倍");
+    }
+    // §8-12 五次泛音余音：起音后 300 ms 仍保留 25% 以上起音幅度（不能塌成正弦 beep）。
+    {
+        const auto audio = renderMarimbaPluck(48000 * 2, 0.5f, 2.5f);
+        const int start = firstNoteSample(audio);
+        requireMarimbaZh(start > 0, "箱琴五次泛音余音测试没有捕获到音符");
+        const double onset = goertzel(audio, start, 2048, 880.0);
+        const double later = goertzel(audio, start + 48000 * 0.3, 2048, 880.0);
+        requireMarimbaZh(onset > 1e-6, "箱琴五次泛音余音测试起音幅度过小");
+        requireMarimbaZh(later / onset > 0.25,
+            "箱琴五次泛音 300 ms 后余音不足（会塌成正弦 beep），剩余比例实际 "
+                + juce::String(later / onset, 4));
+    }
+    // 延音修复（规格 §8 第 13 条）：默认衰减 1.8 s 时尾音由振铃模态接管。
+    // 真实马林巴琴键的基频模态被琴键绳阻尼衰减最快，五次泛音与十分音振铃更久；
+    // 因此 1.1 s 处五次泛音应强于基频，且振铃中的声部不能被提前截断。
+    {
+        const auto audio = renderMarimbaPluck(48000 * 2, 0.5f, 1.8f);
+        const int start = firstNoteSample(audio);
+        requireMarimbaZh(start > 0, "箱琴延音测试没有捕获到音符");
+        // 1.1 s 处：五次泛音强于基频（尾音由振铃模态接管）。
+        const int tail = start + 48000 * 11 / 10;
+        const double baseTail = goertzel(audio, tail, 4096, 220.0);
+        const double quintTail = goertzel(audio, tail, 4096, 880.0);
+        requireMarimbaZh(quintTail > baseTail,
+            "箱琴 1.1 s 处五次泛音应强于基频（尾音应由振铃模态接管），实际 4x="
+                + juce::String(quintTail, 8) + " 1x=" + juce::String(baseTail, 8));
+        // 五次泛音必须比基频衰减得慢（0.3 s → 1.0 s 的保留比）。
+        const double quintRatio = goertzel(audio, start + 48000, 4096, 880.0)
+            / goertzel(audio, start + 48000 * 3 / 10, 4096, 880.0);
+        const double baseRatio = goertzel(audio, start + 48000, 4096, 220.0)
+            / goertzel(audio, start + 48000 * 3 / 10, 4096, 220.0);
+        requireMarimbaZh(quintRatio > baseRatio,
+            "箱琴五次泛音应比基频衰减慢（余音不塌成正弦），实际保留比 "
+                + juce::String(quintRatio, 4) + " vs 基频 " + juce::String(baseRatio, 4));
+        // 振铃中的声部不被提前截断：2.5 s 处仍保留五次泛音余音。
+        const auto longTail = renderMarimbaPluck(48000 * 3, 0.5f, 1.8f);
+        const int longStart = firstNoteSample(longTail);
+        const double residual = goertzel(longTail, longStart + 48000 * 5 / 2, 4096, 880.0);
+        requireMarimbaZh(residual > 1e-8,
+            "箱琴 2.5 s 处应保留五次泛音余音（声部不应被提前截断），实际 "
+                + juce::String(residual, 8));
     }
 
     // An independent instance must not inherit another delay's tail.

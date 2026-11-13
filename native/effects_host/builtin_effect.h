@@ -65,7 +65,7 @@ public:
             // 箱琴：参数顺序 = 参数下标，两端（C++ / JS）必须一致（规格 docs/marimba_effect_spec.md §2）。
             title = juce::String::fromUTF8("箱琴 Marimba");
             add("transpose", "移调", -12, 12, 0, "半音");
-            add("decay", "衰减", 0.2f, 4, 1.2f, "s");
+            add("decay", "衰减", 0.2f, 4, 1.8f, "s");
             add("tone", "音色", 0, 1, 0.6f, "");
             add("sensitivity", "触发", 0, 1, 0.5f, "");
             add("mix", "干湿比", 0, 1, 1, "");
@@ -135,8 +135,8 @@ public:
             marimbaFastRelease = std::exp(-1.0 / (rate * 0.010));
             marimbaShortAlpha = 1.0 - std::exp(-1.0 / (rate * 0.006));
             marimbaLongAlpha = 1.0 - std::exp(-1.0 / (rate * 0.060));
-            marimbaClickAlpha = 1.0 - std::exp(-2.0 * juce::MathConstants<double>::pi * 0.20);
-            marimbaClickDecay = std::exp(-1.0 / (rate * 0.008));
+            // 槌击噪声低通系数逐采样按当前 tone 计算（见 processMarimbaSample）。
+            marimbaClickDecay = std::exp(-1.0 / (rate * marimbaClickDecayTau));
             marimbaDecayTauBase = 1.0 / std::log(1000.0);
             marimbaDecayCoef.fill(0.0);
             marimbaLastDecay = -1.0;
@@ -151,7 +151,7 @@ public:
                 voice.step.fill(0.0);
                 voice.amp.fill(0.0);
             }
-            updateMarimbaDecay(1.2);
+            updateMarimbaDecay(1.8);
         }
     }
     void releaseResources() override {}
@@ -431,7 +431,9 @@ private:
     // 箱琴 Marimba：起音检测 + YIN 音高检测 + 模态加法合成
     // 规格：docs/marimba_effect_spec.md（与网页端 web/effects_worklet.js 1:1 对应）
     // ---------------------------------------------------------------------------
-    static constexpr int marimbaPartialCount = 5;       // 分音数
+    // 模态数：真实马林巴琴键的振动模态是「基频 + 五次泛音（quint）+ 十分音」，
+    // 二、三次泛音被琴键调音抑制——这正是它听起来像木琴的关键（规格 §3）。
+    static constexpr int marimbaPartialCount = 3;
     static constexpr int marimbaVoiceCount = 4;          // 同时发声的声部数
     static constexpr int marimbaDecimation = 4;          // 抽取倍数
     static constexpr double marimbaMinFrequency = 75.0;  // 可检测最低频率
@@ -439,18 +441,27 @@ private:
     static constexpr double marimbaOnsetBase = 0.05;     // 起音绝对阈值基准
     static constexpr double marimbaEnergyRatio = 1.6;    // 起音判定：短时 / 长时能量比
     static constexpr double marimbaRearmRatio = 1.02;    // 重新武装阈值
-    static constexpr double marimbaVelocityReference = 0.30;
+    static constexpr double marimbaVelocityReference = 0.45;
     static constexpr double marimbaVelocityFloor = 0.25;
     static constexpr double marimbaVelocityCeiling = 1.0;
-    static constexpr double marimbaVoiceGain = 0.20;    // 单声部分音整体增益（槌击噪声不乘）
-    static constexpr double marimbaClickGain = 0.08;     // 槌击噪声初始增益
+    static constexpr double marimbaVelocityLevelFloor = 0.50; // 力度 → 音量映射下限
+    static constexpr double marimbaVoiceGain = 0.30;    // 单声部分音整体增益（槌击噪声不乘）
+    static constexpr double marimbaClickGain = 0.09;     // 槌击噪声初始增益
+    static constexpr double marimbaClickCutoffBase = 0.10; // 槌击噪声低通截止频率基准（× 采样率）
+    static constexpr double marimbaClickCutoffTone = 0.25; // 槌击噪声低通截止频率的音色增量（× 采样率）
+    static constexpr double marimbaClickDecayTau = 0.006; // 槌击噪声衰减时间常数（秒）
     static constexpr double marimbaVoiceEndLevel = 1e-4; // 声部结束阈值
     static constexpr double marimbaEnergyFloor = 0.002;  // 捕获窗口 RMS 下限
     static constexpr double marimbaYinThreshold = 0.15;  // YIN 绝对阈值
-    static constexpr double marimbaPartialRatio[marimbaPartialCount] = {1.0, 2.0, 3.0, 4.0, 6.0};
-    static constexpr double marimbaPartialBase[marimbaPartialCount] = {1.0, 0.06, 0.03, 0.05, 0.0};
-    static constexpr double marimbaPartialDelta[marimbaPartialCount] = {0.0, 0.10, 0.12, 0.30, 0.07};
-    static constexpr double marimbaPartialDecayFactor[marimbaPartialCount] = {1.0, 0.55, 0.42, 0.30, 0.22};
+    static constexpr double marimbaPartialRatio[marimbaPartialCount] = {1.0, 4.0, 10.0};
+    static constexpr double marimbaPartialDetune[marimbaPartialCount] = {0.0, 0.0012, -0.0030};
+    static constexpr double marimbaPartialBase[marimbaPartialCount] = {1.0, 0.22, 0.0};
+    static constexpr double marimbaPartialDelta[marimbaPartialCount] = {0.0, 0.38, 0.08};
+    // 分音衰减系数（相对基频时间常数）。
+    // 真实马林巴琴键的基频模态被琴键绳（节点）阻尼，衰减最快；四次泛音（quint）与
+    // 十分音这两个横向模态振铃更久——正是这层「余音」让马林巴听起来像马林巴而不是
+    // 像一段正弦波。因此高次模态的时间常数必须比基频长。
+    static constexpr double marimbaPartialDecayFactor[marimbaPartialCount] = {1.0, 1.30, 1.10};
 
     struct MarimbaVoice {
         bool active = false;
@@ -484,7 +495,6 @@ private:
     double marimbaFastRelease = 0.0;
     double marimbaShortAlpha = 0.0;
     double marimbaLongAlpha = 0.0;
-    double marimbaClickAlpha = 0.0;
     double marimbaClickDecay = 0.0;
     double marimbaDecayTauBase = 0.0;   // 1 / log(1000)
     double marimbaLastDecay = -1.0;
@@ -530,11 +540,16 @@ private:
         voice->age = marimbaNextVoiceAge++;
         voice->clickAmp = marimbaClickGain * velocity;
         voice->clickLp = 0.0;
+        // 力度映射到整体音量：弱拨仍有轻微存在感，强拨明显更响。
+        const double level = marimbaVelocityLevelFloor
+            + (1.0 - marimbaVelocityLevelFloor) * velocity;
         for (int p = 0; p < marimbaPartialCount; ++p) {
             const size_t index = static_cast<size_t>(p);
             voice->phase[index] = 0.0;
-            voice->amp[index] = 1.0;
-            voice->step[index] = juce::MathConstants<double>::twoPi * frequency * marimbaPartialRatio[index] / rate;
+            voice->amp[index] = level;
+            // 微失谐让五次 / 十分音产生缓慢拍音（真实琴键并非严格整数倍）。
+            voice->step[index] = juce::MathConstants<double>::twoPi * frequency * marimbaPartialRatio[index]
+                * (1.0 + marimbaPartialDetune[index]) / rate;
         }
     }
 
@@ -636,6 +651,9 @@ private:
         // 步骤 D：声部合成（模态加法合成 + 槌击噪声）。
         const double noise = nextMarimbaNoise();
         const double tone = static_cast<double>(values[2]);
+        // 槌击噪声亮度随音色变化：音色越大槌头越硬，冲击越脆（逐采样计算一次）。
+        const double clickAlpha = 1.0 - std::exp(-juce::MathConstants<double>::twoPi
+            * (marimbaClickCutoffBase + marimbaClickCutoffTone * tone));
         double wet = 0.0;
         for (auto& voice : marimbaVoices) {
             if (!voice.active) continue;
@@ -648,11 +666,20 @@ private:
                     * std::sin(voice.phase[index]);
                 voice.amp[index] *= marimbaDecayCoef[index];
             }
-            voice.clickLp += marimbaClickAlpha * (noise - voice.clickLp);
+            voice.clickLp += clickAlpha * (noise - voice.clickLp);
             const double click = (noise - voice.clickLp) * voice.clickAmp;
             voice.clickAmp *= marimbaClickDecay;
             wet += sum * marimbaVoiceGain + click;
-            if (voice.amp[0] < marimbaVoiceEndLevel && voice.clickAmp < marimbaVoiceEndLevel) voice.active = false;
+            // 结束判定必须看全部模态：四次 / 十分音比基频振铃更久，
+            // 只看基频会在余音还在响的时候就把声部掐掉（听起来像「延音没了」）。
+            bool audible = false;
+            for (int p = 0; p < marimbaPartialCount; ++p) {
+                if (voice.amp[static_cast<size_t>(p)] >= marimbaVoiceEndLevel) {
+                    audible = true;
+                    break;
+                }
+            }
+            if (!audible && voice.clickAmp < marimbaVoiceEndLevel) voice.active = false;
         }
         return wet;
     }
