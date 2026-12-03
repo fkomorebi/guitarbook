@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import 'chord_lesson.dart';
 import 'chord_course.dart';
+import 'chord_identifier_panel.dart';
 import 'chord_tab.dart';
 import 'chord_theory.dart';
 import 'chord_understanding.dart';
@@ -75,6 +76,11 @@ class _ChordsPageState extends State<ChordsPage> {
                         selected: _mode == 2,
                         onSelected: (_) => _switch(2),
                       ),
+                      ChoiceChip(
+                        label: const Text('指板识别'),
+                        selected: _mode == 3,
+                        onSelected: (_) => _switch(3),
+                      ),
                     ],
                   ),
                   const SizedBox(height: 20),
@@ -87,6 +93,11 @@ class _ChordsPageState extends State<ChordsPage> {
                     visible: _mode == 1,
                     maintainState: true,
                     child: const ChordUnderstanding(),
+                  ),
+                  Visibility(
+                    visible: _mode == 3,
+                    maintainState: true,
+                    child: const ChordIdentifierPanel(),
                   ),
                   if (_mode == 2) ...[
                     Text('从第一个和弦开始', style: theme.textTheme.headlineMedium),

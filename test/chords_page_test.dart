@@ -175,4 +175,73 @@ void main() {
     expect(find.textContaining('最粗的是六弦'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets('指板识别模式可以标出和弦，切换模式后标记保留', (tester) async {
+    await tester.pumpWidget(const GuitarbookApp());
+    await tester.ensureVisible(find.text('和弦练习'));
+    await tester.tap(find.text('和弦练习'));
+    await tester.pumpAndSettle();
+
+    await tester.ensureVisible(find.text('指板识别'));
+    await tester.tap(find.text('指板识别'));
+    await tester.pumpAndSettle();
+    expect(find.text('模拟吉他指板'), findsNothing);
+    expect(
+      find.text('在指板上点出你按了哪根弦、哪一品，下面会立刻算出这是什么和弦。点同一格取消，点同一根弦的其他品会移动标记。'),
+      findsOneWidget,
+    );
+
+    await tester.ensureVisible(find.widgetWithText(ActionChip, 'Am'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(ActionChip, 'Am'));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('identifier-result-name')), findsOneWidget);
+    final name = tester.widget<Text>(
+      find.byKey(const ValueKey('identifier-result-name')),
+    );
+    expect(name.data, '这是 A 小三和弦');
+
+    // 切到别的模式再切回来，标记仍在
+    await tester.ensureVisible(find.text('按弦与转换'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('按弦与转换'));
+    await tester.pumpAndSettle();
+    expect(find.text('现在练 Em'), findsOneWidget);
+    await tester.ensureVisible(find.text('指板识别'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('指板识别'));
+    await tester.pumpAndSettle();
+    expect(
+      tester
+          .widget<Text>(find.byKey(const ValueKey('identifier-result-name')))
+          .data,
+      '这是 A 小三和弦',
+    );
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('指板识别在窄屏双倍字号深色主题下不溢出', (tester) async {
+    tester.view.physicalSize = const Size(320, 700);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData.dark(),
+        home: const MediaQuery(
+          data: MediaQueryData(textScaler: TextScaler.linear(2)),
+          child: ChordsPage(),
+        ),
+      ),
+    );
+    await tester.ensureVisible(find.text('指板识别'));
+    await tester.tap(find.text('指板识别'));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.widgetWithText(ActionChip, 'Am'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(ActionChip, 'Am'));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('identifier-result-name')), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
 }
